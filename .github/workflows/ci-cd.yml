@@ -1,0 +1,233 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch cancels the previous run, except on main,
+# where a running deployment must not be interrupted.
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PYTHON_VERSION: "3.13"
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Run test suite
+        # The PostgreSQL integration tests use testcontainers, which needs the
+        # Docker socket that GitHub-hosted runners provide.
+        run: pytest --cov=app --cov-report=term-missing --cov-report=xml
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage.xml
+          if-no-files-found: ignore
+
+  docker:
+    name: Build Docker image
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: vkazarme:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: Deploy to production
+    needs: [test, docker]
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment:
+      name: production
+    # Never let two deployments overlap on the server.
+    concurrency:
+      group: production-deploy
+      cancel-in-progress: false
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Configure SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SERVER_NAME: ${{ secrets.SERVER_NAME }}
+          SERVER_USER: ${{ secrets.SERVER_USER }}
+        run: |
+          set -euo pipefail
+          : "${SSH_PRIVATE_KEY:?the SSH_PRIVATE_KEY secret is not configured}"
+          : "${SERVER_NAME:?the SERVER_NAME secret is not configured}"
+          : "${SERVER_USER:?the SERVER_USER secret is not configured}"
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > "$HOME/.ssh/deploy_key"
+          chmod 600 "$HOME/.ssh/deploy_key"
+
+          for attempt in 1 2 3 4 5; do
+            if ssh-keyscan -T 10 -H "$SERVER_NAME" > "$HOME/.ssh/known_hosts" 2>/dev/null \
+               && [ -s "$HOME/.ssh/known_hosts" ]; then
+              break
+            fi
+            echo "ssh-keyscan attempt ${attempt} failed; retrying in 5s..."
+            sleep 5
+          done
+          if [ ! -s "$HOME/.ssh/known_hosts" ]; then
+            echo "::error::Could not obtain the SSH host key for the deployment server."
+            exit 1
+          fi
+
+          cat > "$HOME/.ssh/config" <<EOF
+          Host deploy-target
+            HostName ${SERVER_NAME}
+            User ${SERVER_USER}
+            IdentityFile ${HOME}/.ssh/deploy_key
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+            UserKnownHostsFile ${HOME}/.ssh/known_hosts
+          EOF
+          chmod 600 "$HOME/.ssh/config"
+
+      - name: Check server prerequisites
+        run: |
+          set -euo pipefail
+          ssh -o BatchMode=yes deploy-target 'echo "Connected to $(hostname) as $(whoami)"'
+          ssh -o BatchMode=yes deploy-target \
+            'command -v rsync >/dev/null 2>&1 || { echo "rsync is required on the server (apt install rsync)" >&2; exit 1; }'
+          ssh -o BatchMode=yes deploy-target \
+            'docker compose version >/dev/null 2>&1 || command -v docker-compose >/dev/null 2>&1 || { echo "Docker Compose is required on the server" >&2; exit 1; }'
+
+      - name: Upload application files
+        run: |
+          set -euo pipefail
+          rsync -az --delete \
+            --exclude='/.git/' \
+            --exclude='/.github/' \
+            --exclude='/.venv/' \
+            --exclude='/.env' \
+            --exclude='/.pytest_cache/' \
+            --exclude='/.mypy_cache/' \
+            --exclude='/.coverage' \
+            --exclude='/coverage.xml' \
+            --exclude='/htmlcov/' \
+            --exclude='/tests/' \
+            --exclude='/old_secrets.txt' \
+            --exclude='__pycache__/' \
+            --exclude='*.pyc' \
+            ./ deploy-target:vkazarme/
+
+      - name: Write server environment from GitHub Secrets
+        env:
+          APP_SECRET: ${{ secrets.SECRET }}
+          POSTGRES_USER: ${{ secrets.POSTGRES_USER }}
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          POSTGRES_DB: ${{ secrets.POSTGRES_DB }}
+        run: |
+          set -euo pipefail
+          for name in APP_SECRET POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Missing GitHub secret ${name}; add it under Settings -> Secrets and variables -> Actions."
+              exit 1
+            fi
+          done
+
+          # Restrictive, URL-safe values: they end up in a .env file and in the
+          # DATABASE_URL, where quotes, spaces, '@', ':' or '/' would break it.
+          if ! [[ "$POSTGRES_USER" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+            echo "::error::POSTGRES_USER may contain only letters, digits and underscores."
+            exit 1
+          fi
+          if ! [[ "$POSTGRES_DB" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+            echo "::error::POSTGRES_DB may contain only letters, digits and underscores."
+            exit 1
+          fi
+          if ! [[ "$POSTGRES_PASSWORD" =~ ^[A-Za-z0-9._~-]{8,}$ ]]; then
+            echo "::error::POSTGRES_PASSWORD must be at least 8 URL-safe characters (A-Z a-z 0-9 . _ ~ -)."
+            exit 1
+          fi
+          if ! [[ "$APP_SECRET" =~ ^[A-Za-z0-9._~+/=-]{32,}$ ]]; then
+            echo "::error::SECRET must be at least 32 characters without spaces or quotes."
+            exit 1
+          fi
+
+          # Stream the values over SSH stdin so they never appear in a remote
+          # command line or in the workflow log; write atomically.
+          {
+            printf 'SECRET=%s\n' "$APP_SECRET"
+            printf 'POSTGRES_USER=%s\n' "$POSTGRES_USER"
+            printf 'POSTGRES_PASSWORD=%s\n' "$POSTGRES_PASSWORD"
+            printf 'POSTGRES_DB=%s\n' "$POSTGRES_DB"
+            printf 'SEED_ENABLED=false\n'
+          } | ssh -o BatchMode=yes deploy-target '
+              umask 077
+              mkdir -p "$HOME/vkazarme"
+              cat > "$HOME/vkazarme/.env.new"
+              for key in SECRET POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB; do
+                if ! grep -q "^${key}=." "$HOME/vkazarme/.env.new"; then
+                  echo "Incomplete environment file: ${key} is missing" >&2
+                  exit 1
+                fi
+              done
+              mv "$HOME/vkazarme/.env.new" "$HOME/vkazarme/.env"
+            '
+          echo "Wrote ~/vkazarme/.env from GitHub Secrets."
+
+      - name: Deploy on the server
+        run: |
+          set -euo pipefail
+          ssh -o BatchMode=yes deploy-target 'cd "$HOME/vkazarme" && bash scripts/deploy.sh'
+
+      - name: Deployment summary
+        run: |
+          {
+            echo "### Deployment succeeded :rocket:"
+            echo ""
+            echo "- Commit: \`${{ github.sha }}\`"
+            echo "- Environment: \`production\`"
+            echo "- Web app: \`http://<server>/\` (health checked from the host)"
+          } >> "$GITHUB_STEP_SUMMARY"

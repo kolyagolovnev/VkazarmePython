@@ -1,5 +1,7 @@
 # Vkazarme — Social Network for Fellow Servicemen
 
+[![CI/CD](https://github.com/kolyagolovnev/VkazarmePython/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/kolyagolovnev/VkazarmePython/actions/workflows/ci-cd.yml)
+
 A clean-room rebuild of the educational social-network backend (OpenAPI spec v0.3),
 built top-down: **API spec → tests → handlers → services → mock (in-memory)
 repositories**, with the database layer deliberately left for last.
@@ -144,9 +146,11 @@ cp .env.example .env             # optional; defaults work
 .venv/bin/uvicorn app.main:app --port 9999 --reload
 ```
 
-- Web client: <http://localhost:9999/> (served from `frontend/index.html` by
-  the ASGI middleware in `app/middleware.py`, which also adds CORS headers and
-  answers preflight `OPTIONS` requests)
+- Web client: <http://localhost:9999/> (direct uvicorn dev server; the Docker
+  deployment serves the same client on port 80, see [Docker](#docker)). It is
+  served from `frontend/index.html` by the ASGI middleware in
+  `app/middleware.py`, which also adds CORS headers and answers preflight
+  `OPTIONS` requests
 - Swagger UI: <http://localhost:9999/docs>
 - Admins are the emails listed in `admins.json`; they get the admin role at
   signup. Add your admin email there **before** signing up that account.
@@ -240,13 +244,105 @@ automatically when Docker is unavailable).
 ## Docker
 
 ```bash
-docker compose up --build           # API on :9999, PostgreSQL schema + example data
+cp .env.example .env                # required: SECRET + database credentials
+docker compose up --build           # web app on :80, PostgreSQL schema + example data
 ```
+
+`docker-compose.yml` contains no credentials. It reads `SECRET`,
+`POSTGRES_USER`, `POSTGRES_PASSWORD` and `POSTGRES_DB` from `.env` (or the
+process environment) and refuses to start when one is missing. The deployment
+pipeline supplies the same values from GitHub Secrets instead.
+
+The web client is then available at <http://localhost/> and Swagger UI at
+<http://localhost/docs>. The host port is mapped in `docker-compose.yml`
+(`"80:9999"`), while uvicorn keeps listening on 9999 inside the container.
 
 The Compose file mounts `admins.json`, `account_examples/` and
 `group_examples/` read-only, so editing the examples only needs
 `docker compose restart api` (the database keeps already seeded rows, though).
 Set `SEED_ENABLED=false` to skip seeding entirely.
+
+Both services restart automatically (`restart: unless-stopped`), and the
+database is published on `127.0.0.1:5433` only — Docker's published ports
+bypass host firewalls, so PostgreSQL is deliberately not exposed to the
+internet.
+
+> Publishing host port 80 needs the port to be free and the Docker daemon to
+> bind it (Docker runs as root, so any user in the `docker` group works). If
+> nginx/Apache already owns port 80, either stop it or put this app behind a
+> reverse proxy and map a different host port in `docker-compose.yml`.
+
+## CI/CD (GitHub Actions)
+
+The pipeline lives in [`.github/workflows/ci-cd.yml`](.github/workflows/ci-cd.yml):
+
+| Trigger | What runs |
+|---|---|
+| Pull request to `main` | tests, Docker image build |
+| Push to `main` | tests, Docker image build, deploy |
+| Manual (*Run workflow*) | tests, Docker image build, deploy (from `main`) |
+
+- **Test** installs `requirements-dev.txt` and runs the whole pytest suite with
+  coverage. The PostgreSQL parity tests start a `postgres:17-alpine` container
+  through testcontainers, which works because GitHub-hosted runners provide
+  Docker.
+- **Build Docker image** verifies that the production image compiles, with a
+  GitHub Actions layer cache.
+- **Deploy** runs only on `main`, only after both jobs above pass, and uses the
+  `production` environment (add required reviewers in *Settings →
+  Environments* to gate it on manual approval).
+
+### Required secrets
+
+The deployment job reads the following secrets (repository-level, or
+environment-level for the `production` environment):
+
+| Secret | Purpose |
+|---|---|
+| `SERVER_NAME` | hostname or IP address of the deployment server |
+| `SERVER_USER` | SSH user; must be able to run Docker (usually in the `docker` group) |
+| `SSH_PRIVATE_KEY` | private key whose public half is in that user's `~/.ssh/authorized_keys` |
+| `SECRET` | application secret (JWT signing); at least 32 characters |
+| `POSTGRES_USER` | database user (letters, digits, underscores) |
+| `POSTGRES_PASSWORD` | database password; at least 8 URL-safe characters (`A-Z a-z 0-9 . _ ~ -`) |
+| `POSTGRES_DB` | database name (letters, digits, underscores) |
+
+The values that were previously hardcoded in `docker-compose.yml` are recorded
+in `old_secrets.txt` (gitignored) to make the migration easy. If the server was
+already deployed, reuse the database credentials there and copy the existing
+`SECRET` from `~/vkazarme/.env`, otherwise PostgreSQL credentials stop matching
+the existing volume and previously issued tokens become invalid.
+
+### How a deployment works
+
+The job connects over SSH, verifies the server's host key with `ssh-keyscan`,
+syncs the repository to `~/vkazarme` with `rsync` (`.env`, `.git`, `tests` and
+`old_secrets.txt` are excluded), writes the runtime secrets, then runs
+[`scripts/deploy.sh`](scripts/deploy.sh) on the server.
+
+1. `~/vkazarme/.env` is generated from the `SECRET` and `POSTGRES_*` GitHub
+   Secrets (atomic write, mode 600, plus `SEED_ENABLED=false`). The values are
+   streamed over SSH stdin, so they never appear in a command line or log. The
+   file is replaced on every deploy — change values in GitHub, not on the
+   server.
+2. `scripts/deploy.sh` validates that the required variables exist.
+3. The stack is built and started with `docker compose up -d --build`.
+4. The script waits for `GET /openapi.json` on `127.0.0.1:80` and, if the API
+   does not come up, prints container logs and fails the run.
+
+Server prerequisites: Docker with the Compose plugin, `rsync`, free ports
+`80` (web app) and `5433` (PostgreSQL, localhost only), and TCP 80 allowed by
+the server firewall. The workflow creates `~/vkazarme` itself; nothing else
+has to be installed there. Port 80 must not be occupied by another web server
+unless a reverse proxy is configured.
+
+To redeploy by hand (same steps the pipeline runs):
+
+```bash
+ssh user@server 'cd ~/vkazarme && bash scripts/deploy.sh'
+```
+
+
 
 ## Spec inconsistencies found (for spec v0.4)
 

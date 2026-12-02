@@ -1,14 +1,22 @@
 services:
+  # No credentials live in this file: the values below are injected at deploy
+  # time from the GitHub Secrets (SECRET, POSTGRES_USER, POSTGRES_PASSWORD,
+  # POSTGRES_DB) through the server-side .env written by the workflow.
   db:
     image: postgres:17-alpine
+    restart: unless-stopped
     environment:
-      POSTGRES_USER: vkazarme
-      POSTGRES_PASSWORD: vkazarme
-      POSTGRES_DB: vkazarme
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required (GitHub secret / .env)}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required (GitHub secret / .env)}
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is required (GitHub secret / .env)}
+    # Localhost only: the database is an implementation detail, not a public
+    # service. Docker's published ports bypass host firewalls, so binding to
+    # 127.0.0.1 keeps PostgreSQL off the internet.
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U vkazarme"]
+      # $$ defers expansion to the container, where POSTGRES_USER is set.
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\""]
       interval: 2s
       timeout: 2s
       retries: 15
@@ -17,14 +25,16 @@ services:
 
   api:
     build: .
+    restart: unless-stopped
     ports:
-      - "9999:9999"
+      # Host port 80 -> uvicorn inside the container (9999).
+      - "80:9999"
     environment:
-      SECRET: ${SECRET:-change_this_to_a_strong_random_secret}
+      SECRET: ${SECRET:?SECRET is required (GitHub secret / .env)}
       ACCESS_TOKEN_TTL_SECONDS: ${ACCESS_TOKEN_TTL_SECONDS:-3600}
       PASSWORD_HASH_ROUNDS: ${PASSWORD_HASH_ROUNDS:-12}
       MEDIA_MAX_BYTES: ${MEDIA_MAX_BYTES:-5000000}
-      DATABASE_URL: postgresql+asyncpg://vkazarme:vkazarme@db:5432/vkazarme
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
       SEED_ENABLED: ${SEED_ENABLED:-true}
       ACCOUNT_EXAMPLES_DIR: ${ACCOUNT_EXAMPLES_DIR:-account_examples}
       GROUP_EXAMPLES_DIR: ${GROUP_EXAMPLES_DIR:-group_examples}
