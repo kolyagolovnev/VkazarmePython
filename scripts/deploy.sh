@@ -52,7 +52,7 @@ log "Building and starting containers"
 
 api_is_up() {
   if command -v curl >/dev/null 2>&1; then
-    curl -fsS -m 5 -o /dev/null http://127.0.0.1:80/openapi.json 2>/dev/null
+    curl -fsS -m 5 -o /dev/null http://127.0.0.1:8000/openapi.json 2>/dev/null
   else
     "${compose[@]}" exec -T api python -c \
       "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9999/openapi.json', timeout=5)" \
@@ -60,7 +60,7 @@ api_is_up() {
   fi
 }
 
-log "Waiting for the API on 127.0.0.1:80"
+log "Waiting for the API on 127.0.0.1:8000"
 healthy=0
 for _ in $(seq 1 30); do
   if api_is_up; then
