@@ -585,13 +585,21 @@
    ============================================================ */
 
 /* Базовый адрес API. Когда клиент открыт с того же сервера (GET /),
-   используем текущий origin; file:// и статический сервер могут передать
-   ?api=http://host:port. */
+   используем текущий origin и каталог страницы: за nginx приложение может
+   жить под префиксом (/projects/vkazarme/), и запросы к API, WebSocket и
+   /media должны идти туда же, а не в корень сайта. file:// и статический
+   сервер могут передать ?api=http://host:port. */
 const API = (() => {
   const override = new URLSearchParams(location.search).get('api');
   if (override) return override.replace(/\/$/, '');
   if (location.protocol === 'http:' || location.protocol === 'https:') {
-    return location.origin;
+    // /projects/vkazarme/ -> /projects/vkazarme
+    // /projects/vkazarme/index.html -> /projects/vkazarme
+    // / или /index.html -> ''
+    let base = location.pathname;
+    if (base.endsWith('/')) base = base.slice(0, -1);
+    else if (/\.[^/]*$/.test(base)) base = base.slice(0, base.lastIndexOf('/'));
+    return location.origin + base;
   }
   return 'http://localhost:9999'; // servers[0].url из OpenAPI
 })();

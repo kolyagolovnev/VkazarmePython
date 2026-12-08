@@ -234,7 +234,7 @@ public chats).
 ## Tests
 
 ```bash
-.venv/bin/python -m pytest          # 285 tests, ~2 min (bcrypt rounds lowered to 4 in tests)
+.venv/bin/python -m pytest          # ~290 tests, ~2 min (bcrypt rounds lowered to 4 in tests)
 ```
 
 The 44 integration tests run the SQLAlchemy repository layer twice — on
@@ -245,7 +245,7 @@ automatically when Docker is unavailable).
 
 ```bash
 cp .env.example .env                # required: SECRET + database credentials
-docker compose up --build           # web app on :80, PostgreSQL schema + example data
+docker compose up --build           # API on 127.0.0.1:8000, PostgreSQL schema + example data
 ```
 
 `docker-compose.yml` contains no credentials. It reads `SECRET`,
@@ -253,9 +253,40 @@ docker compose up --build           # web app on :80, PostgreSQL schema + exampl
 process environment) and refuses to start when one is missing. The deployment
 pipeline supplies the same values from GitHub Secrets instead.
 
-The web client is then available at <http://localhost/> and Swagger UI at
-<http://localhost/docs>. The host port is mapped in `docker-compose.yml`
-(`"80:9999"`), while uvicorn keeps listening on 9999 inside the container.
+The web client is then available at <http://localhost:8000/> and Swagger UI at
+<http://localhost:8000/docs>. The host port is mapped in `docker-compose.yml`
+(`"127.0.0.1:8000:9999"`), while uvicorn keeps listening on 9999 inside the
+container and declares `--root-path /projects/vkazarme` for reverse-proxy
+deployments.
+
+### Reverse proxy
+
+The container is designed to sit behind nginx under a path prefix (the
+production config uses `/projects/vkazarme/`). nginx must strip the prefix
+before forwarding (a trailing slash in `proxy_pass` does that):
+
+```nginx
+# In the http {} block:
+map $http_upgrade $connection_upgrade { default upgrade; '' close; }
+
+location /projects/vkazarme/ {
+    proxy_pass http://127.0.0.1:8000/;
+    proxy_http_version 1.1;
+    proxy_set_header Host              $host;
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Upgrade           $http_upgrade;
+    proxy_set_header Connection        $connection_upgrade;
+    proxy_read_timeout 3600s;
+}
+```
+
+The bundled client detects the prefix from its own URL, so REST requests,
+WebSocket connections and `/media` links all stay under `/projects/vkazarme/`.
+uvicorn's `--root-path` makes the FastAPI routers and Swagger UI use the same
+public prefix.
+
 
 The Compose file mounts `admins.json`, `account_examples/` and
 `group_examples/` read-only, so editing the examples only needs
@@ -267,10 +298,9 @@ database is published on `127.0.0.1:5433` only — Docker's published ports
 bypass host firewalls, so PostgreSQL is deliberately not exposed to the
 internet.
 
-> Publishing host port 80 needs the port to be free and the Docker daemon to
-> bind it (Docker runs as root, so any user in the `docker` group works). If
-> nginx/Apache already owns port 80, either stop it or put this app behind a
-> reverse proxy and map a different host port in `docker-compose.yml`.
+> The API is published on `127.0.0.1:8000` only, so it is reached through the
+> reverse proxy rather than directly from the internet. Keep the `proxy_pass`
+> target and the Compose port mapping in sync if you change the host port.
 
 ## CI/CD (GitHub Actions)
 

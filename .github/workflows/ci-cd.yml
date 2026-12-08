@@ -229,5 +229,5 @@ jobs:
             echo ""
             echo "- Commit: \`${{ github.sha }}\`"
             echo "- Environment: \`production\`"
-            echo "- Web app: \`http://<server>/\` (health checked from the host)"
+            echo "- Web app: \`http://<server>/projects/vkazarme/\` (health checked from the host)"
           } >> "$GITHUB_STEP_SUMMARY"

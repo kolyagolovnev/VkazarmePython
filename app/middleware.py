@@ -7,6 +7,11 @@ implements cross-cutting HTTP concerns that are awkward to express as routes.
   single-page client is available from the same origin as the REST API.
 * Every other file that exists under ``frontend/`` is served as a static
   asset, unless its path belongs to the API namespace.
+* The static lookup uses the same "route path" as the routers: the ASGI
+  ``root_path`` is stripped first. Behind nginx the public prefix is stripped
+  by ``proxy_pass`` and uvicorn (``--root-path``) adds it back to
+  ``scope["path"]``; without this step the middleware would not recognise
+  ``/`` and would answer with the API's 404.
 * CORS headers are added to every HTTP response and preflight ``OPTIONS``
   requests are answered directly.  This keeps the frontend usable both when
   it is served by this app and when it is opened from another origin (for
@@ -57,6 +62,22 @@ def _default_frontend_dir() -> Path:
     return Path(configured).expanduser() if configured else _PROJECT_ROOT / "frontend"
 
 
+def _route_path(scope: Scope) -> str:
+    """Return the request path as the routers see it (``root_path`` removed).
+
+    Starlette matches routes against this path, so the static frontend must
+    use the same view.  Behind a reverse proxy the raw ``scope["path"]`` may
+    still carry the public prefix (``/projects/vkazarme/``) while the app is
+    mounted at ``root_path``; without stripping it the middleware would not
+    recognise ``/`` and would answer with the API's 404.
+    """
+    path = scope.get("path", "/")
+    root_path = scope.get("root_path", "").rstrip("/")
+    if root_path and (path == root_path or path.startswith(root_path + "/")):
+        path = path[len(root_path):] or "/"
+    return path
+
+
 class FrontendMiddleware:
     """Serve the frontend from ``/`` and make the API cross-origin friendly."""
 
@@ -89,7 +110,7 @@ class FrontendMiddleware:
             return
 
         method = scope.get("method", "GET").upper()
-        path = scope.get("path", "/")
+        path = _route_path(scope)
         origin = self._request_origin(scope)
         allowed_origin = self._allowed_origin(origin)
 
