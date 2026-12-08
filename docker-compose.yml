@@ -27,8 +27,7 @@ services:
     build: .
     restart: unless-stopped
     ports:
-      # Host port 80 -> uvicorn inside the container (9999).
-      - "80:9999"
+      - "127.0.0.1:8000:9999"
     environment:
       SECRET: ${SECRET:?SECRET is required (GitHub secret / .env)}
       ACCESS_TOKEN_TTL_SECONDS: ${ACCESS_TOKEN_TTL_SECONDS:-3600}
